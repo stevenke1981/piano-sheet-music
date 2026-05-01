@@ -23,10 +23,12 @@ HAS_VEROVIO   = _have("verovio")
 HAS_MUSIC21   = _have("music21")
 HAS_CAIROSVG  = _have("cairosvg")
 HAS_SVGLIB    = _have("svglib")
+HAS_PLAYWRIGHT= _have("playwright")
 HAS_LILYPOND  = bool(os.popen("lilypond --version 2>/dev/null").read().strip())
 
-# cairosvg needs libcairo native DLL (may fail on Windows); svglib is pure Python
-HAS_SVG_PDF   = HAS_CAIROSVG or HAS_SVGLIB
+# Ranked SVG→PDF converters: playwright (best, handles <use xlink:href>),
+# cairosvg (good, needs native libcairo), svglib (fallback, misses <use>)
+HAS_SVG_PDF   = HAS_PLAYWRIGHT or HAS_CAIROSVG or HAS_SVGLIB
 
 RENDERER = (
     "verovio"   if HAS_VEROVIO and HAS_MUSIC21 and HAS_SVG_PDF else
@@ -207,23 +209,62 @@ BUILT_INS = {
 # ── Renderers ─────────────────────────────────────────────────────────────────
 
 def _svg_to_pdf(svg_text: str, out_pdf: str):
-    """Convert an SVG string to a PDF file. Tries cairosvg, then svglib."""
+    """
+    Convert a Verovio SVG string to PDF.
+    Priority: Playwright (best) > cairosvg > svglib (may miss <use> symbols).
+    """
     tmp_svg = tempfile.mktemp(suffix=".svg")
     Path(tmp_svg).write_text(svg_text, encoding="utf-8")
     try:
+        if HAS_PLAYWRIGHT:
+            _playwright_svg_to_pdf(tmp_svg, out_pdf)
+            return
         if HAS_CAIROSVG:
             import cairosvg
             cairosvg.svg2pdf(url=tmp_svg, write_to=out_pdf)
             return
-        # svglib fallback (pure Python, no native libs needed)
+        # svglib: may render blank for SVGs that use <use xlink:href> symbols
         from svglib.svglib import svg2rlg
         from reportlab.graphics import renderPDF
         drawing = svg2rlg(tmp_svg)
-        if drawing is None:
-            raise RuntimeError("svglib could not parse SVG")
+        if drawing is None or not drawing.contents:
+            raise RuntimeError("svglib produced empty drawing — install playwright")
         renderPDF.drawToFile(drawing, out_pdf)
     finally:
         try: os.unlink(tmp_svg)
+        except: pass
+
+
+def _playwright_svg_to_pdf(svg_path: str, out_pdf: str):
+    """Render SVG to PDF via headless Chromium (perfect <use xlink:href> support)."""
+    from playwright.sync_api import sync_playwright
+
+    svg_uri = Path(svg_path).as_uri()
+    # Wrap SVG in a minimal HTML so Chromium can print it as A4
+    html = f"""<!DOCTYPE html>
+<html><head><style>
+  html,body{{margin:0;padding:0;background:white}}
+  img{{max-width:100%;height:auto;display:block}}
+</style></head>
+<body><img src="{svg_uri}"></body></html>"""
+
+    tmp_html = tempfile.mktemp(suffix=".html")
+    Path(tmp_html).write_text(html, encoding="utf-8")
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            page = browser.new_page()
+            page.goto(Path(tmp_html).as_uri(), wait_until="networkidle")
+            page.pdf(
+                path=out_pdf,
+                format="A4",
+                print_background=True,
+                margin={"top": "10mm", "bottom": "10mm",
+                        "left": "10mm", "right": "10mm"},
+            )
+            browser.close()
+    finally:
+        try: os.unlink(tmp_html)
         except: pass
 
 
